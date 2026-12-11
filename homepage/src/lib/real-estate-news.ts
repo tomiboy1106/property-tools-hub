@@ -17,7 +17,6 @@ const NEWS_STALE_AFTER_MS = 48 * 60 * 60 * 1000;
 const LTN_NEWS_PAGES = [
   "https://estate.ltn.com.tw/news",
   "https://estate.ltn.com.tw/thinking",
-  "https://estate.ltn.com.tw/",
 ];
 const NEXT_APPLE_PROPERTY_PAGE = "https://news.nextapple.com/realtime/property";
 const NEXT_APPLE_PROPERTY_RSS = "https://news.nextapple.com/api/rss/category/property";
@@ -239,6 +238,7 @@ function getTextSimilarity(first: string, second: string) {
 function removeDuplicateNews(items: RealEstateNewsItem[]) {
   return items.filter((item, index, allItems) =>
     allItems.slice(0, index).every((existingItem) =>
+      existingItem.url !== item.url &&
       normalizeTitle(existingItem.title) !== normalizeTitle(item.title) &&
       getTextSimilarity(existingItem.summary, item.summary) < 0.62,
     ),
