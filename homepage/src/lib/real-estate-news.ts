@@ -6,7 +6,10 @@ export type RealEstateNewsItem = {
   source: string;
   url: string;
   publishedAt: string;
+  publishedAtTime?: string;
 };
+
+type NewsFetchMode = "fresh" | "cached";
 
 const NEWS_CACHE_KEY = "juhong:homepage:real-estate-news:v3";
 const NEWS_REVALIDATE_SECONDS = 60 * 60;
@@ -119,6 +122,9 @@ const OTHER_LOCAL_MARKET_KEYWORDS = [
   "新北",
   "淡水",
   "淡海",
+  "北捷",
+  "南港",
+  "大湖公園",
   "林口",
   "三重",
   "板橋",
@@ -135,6 +141,8 @@ const OTHER_LOCAL_MARKET_KEYWORDS = [
   "北市",
   "雙北",
   "桃園",
+  "桃捷",
+  "蘆興埤",
   "青埔",
   "藝文",
   "龜山",
@@ -145,6 +153,9 @@ const OTHER_LOCAL_MARKET_KEYWORDS = [
   "竹北",
   "台南",
   "臺南",
+  "南市府",
+  "南科",
+  "平實重劃區",
   "嘉義",
   "雲林",
   "彰化",
@@ -234,39 +245,32 @@ function removeDuplicateNews(items: RealEstateNewsItem[]) {
   );
 }
 
-function formatPublishedAt(value: string) {
-  if (!value) {
-    return "";
-  }
-
+function parsePublication(value: string) {
   const date = new Date(value);
 
   if (Number.isNaN(date.getTime())) {
-    return value.slice(0, 10);
+    return { publishedAt: "" };
   }
 
-  return new Intl.DateTimeFormat("zh-TW", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    timeZone: "Asia/Taipei",
-  })
-    .format(date)
-    .replaceAll("/", "-");
+  const publishedAt = new Intl.DateTimeFormat("zh-TW", {
+    year: "numeric", month: "2-digit", day: "2-digit", timeZone: "Asia/Taipei",
+  }).format(date).replaceAll("/", "-");
+
+  return { publishedAt, publishedAtTime: date.toISOString() };
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 8000) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+function fetchNewsResponse(url: string, mode: NewsFetchMode, headers: HeadersInit = {}, timeoutMs = 8000) {
+  const requestHeaders = new Headers(headers);
+  requestHeaders.set("user-agent", "Mozilla/5.0 JuhongHomepage/1.0");
+  if (mode === "fresh") requestHeaders.set("cache-control", "no-cache");
 
-  try {
-    return await fetch(url, {
-      ...init,
-      signal: controller.signal,
-    });
-  } finally {
-    clearTimeout(timeout);
-  }
+  return fetch(url, {
+    ...(mode === "fresh"
+      ? { cache: "no-store" }
+      : { next: { revalidate: NEWS_REVALIDATE_SECONDS } }),
+    headers: requestHeaders,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
 }
 
 function readJsonString(html: string, key: string) {
@@ -315,8 +319,8 @@ function isNationwideNews(item: Pick<RealEstateNewsItem, "title" | "summary">) {
   return NATIONWIDE_KEYWORDS.some((keyword) => text.includes(keyword));
 }
 
-function isNationwideHeadline(item: Pick<RealEstateNewsItem, "title">) {
-  return NATIONWIDE_KEYWORDS.some((keyword) => item.title.includes(keyword));
+function hasNationwideScope(text: string) {
+  return /全[台臺國]|[五六七]都/.test(text);
 }
 
 function isOtherLocalTitle(item: Pick<RealEstateNewsItem, "title">) {
@@ -340,19 +344,19 @@ function isAllowedNews(item: Pick<RealEstateNewsItem, "title" | "summary">) {
     return false;
   }
 
-  if (isKaohsiungNews(item)) {
+  if (hasNationwideScope(item.title) && hasNationwideScope(item.summary)) {
     return true;
-  }
-
-  if (!isNationwideNews(item)) {
-    return false;
   }
 
   if (isOtherLocalTitle(item)) {
     return false;
   }
 
-  return !isOtherLocalNews(item) || isNationwideHeadline(item);
+  if (isOtherLocalNews(item)) {
+    return isKaohsiungNews({ title: item.title, summary: "" });
+  }
+
+  return isKaohsiungNews(item) || isNationwideNews(item);
 }
 
 function newsPriority(item: Pick<RealEstateNewsItem, "title" | "summary">) {
@@ -374,15 +378,17 @@ function compareNews(first: RealEstateNewsItem, second: RealEstateNewsItem) {
     return publishedDifference;
   }
 
-  return newsPriority(second) - newsPriority(first);
+  return newsPriority(second) - newsPriority(first) ||
+    getPublishedTime(second.publishedAtTime ?? "") - getPublishedTime(first.publishedAtTime ?? "");
 }
 
 function getNewsFreshness(items: RealEstateNewsItem[]) {
-  const newestItem = [...items].sort(compareNews)[0];
-  const newestPublishedTime = newestItem ? getPublishedTime(newestItem.publishedAt) : 0;
+  const newestPublishedTime = Math.max(0, ...items.map(
+    (item) => getPublishedTime(item.publishedAtTime ?? item.publishedAt),
+  ));
 
   return {
-    newestPublishedAt: newestItem?.publishedAt || null,
+    newestPublishedAt: newestPublishedTime ? new Date(newestPublishedTime).toISOString() : null,
     stale:
       newestPublishedTime === 0 ||
       Date.now() - newestPublishedTime > NEWS_STALE_AFTER_MS,
@@ -401,13 +407,13 @@ function parseLtnListPage(html: string, pageUrl: string) {
 
       return {
         title,
-        summary: trimSummary(summary),
+        summary,
         source: "自由時報地產天下",
         url,
         publishedAt: "",
       };
     })
-    .filter((item) => item.title && item.url);
+    .filter((item) => item.title && item.url.startsWith("https://estate.ltn.com.tw/article/"));
 }
 
 function parseNextAppleRss(xml: string) {
@@ -418,31 +424,26 @@ function parseNextAppleRss(xml: string) {
       const title = readXmlTag(item, "title");
       const summary = readXmlTag(item, "description");
       const url = readXmlTag(item, "link");
-      const publishedAt = formatPublishedAt(readXmlTag(item, "pubDate"));
+      const publication = parsePublication(readXmlTag(item, "pubDate"));
 
       return {
         title,
-        summary: trimSummary(summary),
+        summary,
         source: "壹蘋新聞網",
         url,
-        publishedAt,
+        ...publication,
       };
     })
-    .filter((item) => item.title && item.url);
+    .filter((item) => item.title && item.url.startsWith("https://news.nextapple.com/property/"));
 }
 
-async function fetchArticleDetail(item: RealEstateNewsItem) {
+async function fetchArticleDetail(item: RealEstateNewsItem, mode: NewsFetchMode) {
   if (item.source === "壹蘋新聞網") {
     return item;
   }
 
   try {
-    const response = await fetchWithTimeout(item.url, {
-      next: { revalidate: NEWS_REVALIDATE_SECONDS },
-      headers: {
-        "user-agent": "Mozilla/5.0 JuhongHomepage/1.0",
-      },
-    }, 6000);
+    const response = await fetchNewsResponse(item.url, mode, {}, 6000);
 
     if (!response.ok) {
       return item;
@@ -451,73 +452,70 @@ async function fetchArticleDetail(item: RealEstateNewsItem) {
     const html = await response.text();
     const headline = stripHtml(readJsonString(html, "headline"));
     const description = stripHtml(readJsonString(html, "description"));
-    const publishedAt = formatPublishedAt(readJsonString(html, "datePublished"));
+    const publication = parsePublication(readJsonString(html, "datePublished"));
 
     return {
       ...item,
       title: headline || item.title,
-      summary: trimSummary(description || item.summary),
-      publishedAt: publishedAt || item.publishedAt,
+      summary: description || item.summary,
+      ...publication,
     };
   } catch {
     return item;
   }
 }
 
-async function fetchLtnNews() {
-  const results = await Promise.allSettled(
-    LTN_NEWS_PAGES.map(async (pageUrl) => {
-      const response = await fetchWithTimeout(pageUrl, {
-        next: { revalidate: NEWS_REVALIDATE_SECONDS },
-        headers: {
-          "user-agent": "Mozilla/5.0 JuhongHomepage/1.0",
-        },
-      }, 8000);
+const NEWS_SOURCES = [
+  {
+    publisher: "壹蘋新聞網",
+    url: NEXT_APPLE_PROPERTY_RSS,
+    headers: new Headers({ referer: NEXT_APPLE_PROPERTY_PAGE }),
+    parse: parseNextAppleRss,
+  },
+  ...LTN_NEWS_PAGES.map((url) => ({
+    publisher: "自由時報地產天下",
+    url,
+    headers: new Headers(),
+    parse: parseLtnListPage,
+  })),
+];
 
-      if (!response.ok) {
-        throw new Error(`News page fetch failed: ${response.status}`);
-      }
-
-      return parseLtnListPage(await response.text(), pageUrl);
-    }),
-  );
-
-  return results.flatMap((result) => (result.status === "fulfilled" ? result.value : []));
-}
-
-async function fetchNextAppleNews() {
-  const response = await fetchWithTimeout(NEXT_APPLE_PROPERTY_RSS, {
-    next: { revalidate: NEWS_REVALIDATE_SECONDS },
-    headers: {
-      referer: NEXT_APPLE_PROPERTY_PAGE,
-      "user-agent": "Mozilla/5.0 JuhongHomepage/1.0",
-    },
-  }, 8000);
-
-  if (!response.ok) {
-    throw new Error(`Next Apple RSS fetch failed: ${response.status}`);
+async function fetchNewsSource(source: (typeof NEWS_SOURCES)[number], mode: NewsFetchMode) {
+  const { publisher, url } = source;
+  let httpStatus: number | null = null;
+  let items: RealEstateNewsItem[] = [];
+  let error: string | null = null;
+  try {
+    const response = await fetchNewsResponse(url, mode, source.headers);
+    httpStatus = response.status;
+    if (response.ok) {
+      items = source.parse(await response.text(), url);
+      if (!items.length) error = "no-articles-parsed";
+    } else {
+      error = "http-error";
+    }
+  } catch (cause) {
+    error = cause instanceof Error && cause.name === "TimeoutError" ? "timeout" : "fetch-or-parse-error";
   }
 
-  return parseNextAppleRss(await response.text());
+  return { publisher, url, httpStatus, items, error };
 }
 
-async function fetchNewsFromPages() {
-  const results = await Promise.allSettled(
-    [fetchNextAppleNews(), fetchLtnNews()],
-  );
+async function fetchNewsFromPages(mode: NewsFetchMode) {
+  const results = await Promise.all(NEWS_SOURCES.map((source) => fetchNewsSource(source, mode)));
 
   const seen = new Set<string>();
   const filteredCandidates = results
-    .flatMap((result) => (result.status === "fulfilled" ? result.value : []))
+    .flatMap((result) => result.items)
     .filter((item) => {
       const key = normalizeTitle(item.title);
 
-      if (seen.has(key)) {
+      if (seen.has(key) || !isAllowedNews(item)) {
         return false;
       }
 
       seen.add(key);
-      return isAllowedNews(item);
+      return true;
     });
   const candidates = [
     ...filteredCandidates
@@ -529,64 +527,92 @@ async function fetchNewsFromPages() {
       .sort((first, second) => newsPriority(second) - newsPriority(first))
       .slice(0, 12),
   ];
-  const enriched = await Promise.all(candidates.map(fetchArticleDetail));
+  const enriched = await Promise.all(candidates.map((item) => fetchArticleDetail(item, mode)));
+  const details = new Map(enriched.map((item) => [item.url, item]));
+  const sources = results.map(({ items, ...source }) => {
+    const observed = items.map((item) => details.get(item.url) ?? item);
+    const dated = observed.filter((item) => getPublishedTime(item.publishedAt) > 0);
 
-  return removeDuplicateNews(enriched.filter(isAllowedNews).sort(compareNews)).slice(0, 3);
-}
-
-function mergeWithFallback(news: RealEstateNewsItem[]) {
-  const seen = new Set<string>();
-
-  return [...news, ...fallbackNews]
-    .filter(isAllowedNews)
-    .filter((item) => {
-      const key = normalizeTitle(item.title);
-
-      if (seen.has(key)) {
-        return false;
-      }
-
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 3);
-}
-
-export async function refreshRealEstateNews() {
-  const news = await fetchNewsFromPages();
-  const safeNews = mergeWithFallback(news).sort(compareNews);
-  const freshness = getNewsFreshness(safeNews);
-  const redis = getRedis();
-
-  if (redis) {
-    await redis.set(NEWS_CACHE_KEY, safeNews);
-  }
+    return {
+      ...source,
+      fetchedCount: items.length,
+      datedCount: dated.length,
+      newestPublishedAt: getNewsFreshness(dated).newestPublishedAt,
+      newestEligiblePublishedAt: getNewsFreshness(dated.filter(isAllowedNews)).newestPublishedAt,
+    };
+  });
 
   return {
-    items: safeNews,
-    stored: Boolean(redis),
-    ...freshness,
+    items: enriched.filter((item) => getPublishedTime(item.publishedAt) > 0 && isAllowedNews(item)),
+    sources,
   };
 }
 
-export async function getRealEstateNews() {
+function selectNews(news: RealEstateNewsItem[]) {
+  return removeDuplicateNews(news.filter(isAllowedNews).sort(compareNews)).slice(0, 3);
+}
+
+export async function refreshRealEstateNews() {
+  const { items, sources } = await fetchNewsFromPages("fresh");
   const redis = getRedis();
+  const freshNews = selectNews(items);
+  const result = {
+    sources,
+    fetchedEligibleCount: freshNews.length,
+    ...getNewsFreshness(freshNews),
+  };
 
-  if (redis) {
-    const cached = await redis.get<RealEstateNewsItem[]>(NEWS_CACHE_KEY);
-
-    if (cached?.length) {
-      const safeCachedNews = cached.filter(isAllowedNews).sort(compareNews).slice(0, 3);
-
-      if (safeCachedNews.length >= 3) {
-        return safeCachedNews;
-      }
-    }
+  if (!redis) {
+    return { ...result, count: 0, storage: "unconfigured" as const };
   }
 
   try {
-    return (await refreshRealEstateNews()).items;
+    const previous = await redis.get<RealEstateNewsItem[]>(NEWS_CACHE_KEY) ?? [];
+    if (!freshNews.length) {
+      const retained = selectNews(previous);
+      return {
+        ...result,
+        ...getNewsFreshness(retained),
+        count: retained.length,
+        storage: "skipped-no-eligible-news" as const,
+      };
+    }
+
+    const selected = selectNews([...freshNews, ...previous]).map(
+      (item) => ({ ...item, summary: trimSummary(item.summary) }),
+    );
+    const written = await redis.set(NEWS_CACHE_KEY, selected);
+    if (written !== "OK") {
+      return { ...result, count: 0, storage: "write-failed" as const };
+    }
+
+    return {
+      ...result,
+      ...getNewsFreshness(selected),
+      count: selected.length,
+      storage: "written" as const,
+    };
   } catch {
-    return fallbackNews;
+    return { ...result, count: 0, storage: "redis-error" as const };
+  }
+}
+
+export async function getRealEstateNews() {
+  let cached: RealEstateNewsItem[] = [];
+  try {
+    cached = selectNews(await getRedis()?.get<RealEstateNewsItem[]>(NEWS_CACHE_KEY) ?? []);
+  } catch {
+    // A Redis outage can still be served using the news feeds or the fallback.
+  }
+
+  if (cached.length >= 3) return cached;
+
+  try {
+    const { items } = await fetchNewsFromPages("cached");
+    return selectNews([...items, ...cached, ...fallbackNews]).map(
+      (item) => ({ ...item, summary: trimSummary(item.summary) }),
+    );
+  } catch {
+    return selectNews([...cached, ...fallbackNews]);
   }
 }

@@ -9,17 +9,23 @@ export async function GET(request: Request) {
   }
 
   const result = await refreshRealEstateNews();
-  revalidatePath("/");
+  const stored = result.storage === "written";
+  if (stored) {
+    revalidatePath("/");
+  }
 
-  return NextResponse.json(
-    {
-      ok: !result.stale,
-      stored: result.stored,
-      count: result.items.length,
-      newestPublishedAt: result.newestPublishedAt,
-      stale: result.stale,
-      revalidated: true,
-    },
-    { status: result.stale ? 503 : 200 },
-  );
+  const payload = {
+    ...result,
+    ok: stored && !result.stale,
+    stored,
+    revalidated: stored,
+  };
+  const log = JSON.stringify({ event: "news-refresh", ...payload });
+  if (!payload.ok || result.sources.some((source) => source.error)) {
+    console.warn(log);
+  } else {
+    console.info(log);
+  }
+
+  return NextResponse.json(payload, { status: payload.ok ? 200 : 503 });
 }
